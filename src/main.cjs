@@ -26,11 +26,11 @@ async function loadConfig() {
   let stored = {}; try { stored = JSON.parse(await fs.readFile(configPath(), 'utf8')); } catch { /* First run. */ }
   let token = '';
   if (stored.token && safeStorage.isEncryptionAvailable()) try { token = safeStorage.decryptString(Buffer.from(stored.token, 'base64')); } catch { /* Re-authenticate. */ }
-  return { wowRoot: stored.wowRoot || '', apiUrl: GUILD_API_URL, installationId: stored.installationId || crypto.randomUUID(), token, profile: stored.profile || null, expiresAt: stored.expiresAt || null, startWithWindows: stored.startWithWindows, keepRunningInBackground: stored.keepRunningInBackground !== false };
+  return { wowRoot: stored.wowRoot || '', apiUrl: GUILD_API_URL, installationId: stored.installationId || crypto.randomUUID(), token, profile: stored.profile || null, expiresAt: stored.expiresAt || null, startWithWindows: stored.startWithWindows, keepRunningInBackground: stored.keepRunningInBackground !== false, resumeInBackground: stored.resumeInBackground === true };
 }
 async function saveConfig(input) {
   const current = await loadConfig(); const next = { ...current, ...input };
-  const stored = { wowRoot: next.wowRoot, apiUrl: GUILD_API_URL, installationId: next.installationId, profile: next.profile || null, expiresAt: next.expiresAt || null, startWithWindows: next.startWithWindows, keepRunningInBackground: next.keepRunningInBackground };
+  const stored = { wowRoot: next.wowRoot, apiUrl: GUILD_API_URL, installationId: next.installationId, profile: next.profile || null, expiresAt: next.expiresAt || null, startWithWindows: next.startWithWindows, keepRunningInBackground: next.keepRunningInBackground, resumeInBackground: next.resumeInBackground };
   if (next.token) {
     if (!safeStorage.isEncryptionAvailable()) throw new Error('Windows credential encryption is not available on this computer.');
     stored.token = safeStorage.encryptString(next.token).toString('base64');
@@ -156,6 +156,9 @@ if (primaryInstance) app.whenReady().then(async () => {
   background = createBackgroundSettings({ app, loadConfig, saveConfig });
   const preferences = await background.initialize();
   backgroundEnabled = preferences.keepRunningInBackground;
+  const config = await loadConfig();
+  const launchQuietly = startupLaunch || (process.argv.includes('--updated') && config.resumeInBackground);
+  if (config.resumeInBackground) await saveConfig({ resumeInBackground: false });
   const { autoUpdater } = require('electron-updater');
   updates = createUpdateController({
     app, autoUpdater,
@@ -166,7 +169,9 @@ if (primaryInstance) app.whenReady().then(async () => {
     beforeInstall: async () => {
       quitting = true;
       if (syncInFlight) await syncInFlight.catch(() => {});
+      await saveConfig({ resumeInBackground: !mainWindow || !mainWindow.isVisible() });
     },
+    shouldInstallAutomatically: () => !quitting && (!mainWindow || !mainWindow.isVisible()),
   });
   ipcMain.handle('app:version', () => app.getVersion());
   ipcMain.handle('updates:state', () => updates.getState());
@@ -187,12 +192,12 @@ if (primaryInstance) app.whenReady().then(async () => {
   ipcMain.handle('sync:run', () => performSync());
   createTray();
   // Defer background work at sign-in; create the renderer only when opened.
-  if (!startupLaunch) createWindow();
+  if (!launchQuietly) createWindow();
   setTimeout(() => {
     if (quitting) return;
     updates.start();
     void automaticSync();
     setInterval(automaticSync, AUTO_SYNC_INTERVAL_MS);
-  }, startupLaunch ? STARTUP_DELAY_MS : 10_000);
+  }, launchQuietly ? STARTUP_DELAY_MS : 10_000);
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

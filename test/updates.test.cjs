@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { EventEmitter } = require('node:events');
-const { createUpdateController, CHECK_INTERVAL_MS, CHECK_DELAY_MS } = require('../src/updates.cjs');
+const { createUpdateController, CHECK_INTERVAL_MS, CHECK_DELAY_MS, INSTALL_DELAY_MS } = require('../src/updates.cjs');
 const { releaseVersion } = require('../scripts/release-version.cjs');
 
 function fixture(options = {}) {
@@ -84,4 +84,27 @@ test('push builds receive monotonically increasing stable release versions', () 
   assert.equal(releaseVersion('0.9.0', '20'), '0.9.20');
   for (const run of [0, -1, '1; echo unsafe', 65536]) assert.throws(() => releaseVersion('0.8.0', run));
   assert.throws(() => releaseVersion('0.8.1', 3));
+});
+
+test('ready updates apply automatically only after the window is hidden', async () => {
+  let hidden = false;
+  let scheduled;
+  const timers = { setTimeout: (fn, delay) => { assert.equal(delay, INSTALL_DELAY_MS); scheduled = fn; return 'install'; }, clearTimeout() {} };
+  const f = fixture({ timers, shouldInstallAutomatically: () => hidden });
+  f.updater.emit('update-downloaded', { version: '0.8.2' });
+  await scheduled();
+  assert.equal(f.installs, 0, 'visible window defers automatic installation');
+  hidden = true;
+  await scheduled();
+  assert.equal(f.installs, 1);
+  assert.equal(f.controller.getState().status, 'installing');
+});
+
+test('quitting cancels pending automatic installation', () => {
+  const cleared = [];
+  const timers = { setTimeout: () => 'install', clearTimeout: id => cleared.push(id) };
+  const f = fixture({ timers });
+  f.updater.emit('update-downloaded', { version: '0.8.2' });
+  f.controller.stop();
+  assert.deepEqual(cleared, ['install']);
 });

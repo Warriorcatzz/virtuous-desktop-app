@@ -4,11 +4,11 @@ let installationId;
 function showUpdate(state) {
   const status = state.status;
   const labels = {
-    idle: 'Updates download automatically and install when you quit the app.',
+    idle: 'Updates download automatically and apply while the app runs in the tray.',
     checking: 'Checking for updates…',
     current: 'You have the latest version. Updates are checked automatically.',
     downloading: `Downloading version ${state.nextVersion || ''}… ${state.percent || 0}%`,
-    ready: `Version ${state.nextVersion || ''} is ready. Quit from the tray to install it, or restart now.`,
+    ready: `Version ${state.nextVersion || ''} is ready. Close the window to update quietly in the tray, or restart now.`,
     installing: 'Finishing sync and restarting to install the update…',
     error: state.message || 'Updates are temporarily unavailable. We will try again automatically.',
     disabled: 'Automatic updates are available in the installed Windows app.',
