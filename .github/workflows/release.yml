@@ -45,6 +45,18 @@ jobs:
           if (-not (Test-Path (Join-Path $installDir 'Virtuous Companion.exe'))) { throw 'App was not installed' }
           $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Virtuous Companion')
           if ($entries.Count -ne 1 -or -not $entries[0].UninstallString) { throw 'Windows uninstall registration missing' }
+          # Exercise quiet startup and uninstall while the app is running in its tray.
+          $appProcess = Start-Process -FilePath (Join-Path $installDir 'Virtuous Companion.exe') -ArgumentList '--startup' -WindowStyle Hidden -PassThru
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $startupRegistered = $false
+          for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            Start-Sleep -Seconds 1
+            $appProcess.Refresh()
+            if ($appProcess.HasExited) { throw 'Quiet background startup exited unexpectedly' }
+            $startup = Get-ItemProperty -Path $runKey -Name 'dk.virtuous.companion' -ErrorAction SilentlyContinue
+            if ($startup -and $startup.'dk.virtuous.companion' -match '--startup') { $startupRegistered = $true; break }
+          }
+          if (-not $startupRegistered) { throw 'Default Windows startup registration missing' }
           $uninstaller = Join-Path $installDir 'Uninstall Virtuous Companion.exe'
           $process = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Uninstaller exited $($process.ExitCode)" }
@@ -52,6 +64,8 @@ jobs:
           if (Test-Path (Join-Path $installDir 'Virtuous Companion.exe')) { throw 'Uninstall left the app executable behind' }
           $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Virtuous Companion')
           if ($entries.Count) { throw 'Uninstall registration was not removed' }
+          $startup = Get-ItemProperty -Path $runKey -Name 'dk.virtuous.companion' -ErrorAction SilentlyContinue
+          if ($startup) { throw 'Uninstall left the Windows startup entry behind' }
       - name: Write installer checksum
         shell: pwsh
         run: |
@@ -104,3 +118,4 @@ jobs:
             if [ "$newest" != "$VERSION" ]; then make_latest=false; fi
           fi
           gh release edit "$tag" --draft=false --latest="$make_latest"
+
