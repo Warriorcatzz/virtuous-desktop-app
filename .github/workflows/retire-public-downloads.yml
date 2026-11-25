@@ -1,0 +1,53 @@
+name: Remove public desktop downloads
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/retire-public-downloads.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  remove-public-downloads:
+    runs-on: ubuntu-latest
+    steps:
+      # The original v0.8.1-v0.8.4 assets were backed up locally and their
+      # lengths/SHA256 digests verified before this migration was committed.
+      - name: Remove public installer assets and update release instructions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[] | .assets[] | select(.name == "Virtuous-Companion-Setup.exe" or .name == "Virtuous-Companion-Setup.exe.blockmap" or .name == "latest.yml" or .name == "SHA256SUMS.txt") | .id' > /tmp/public-companion-assets
+          while IFS= read -r asset; do
+            test -n "$asset" || continue
+            gh api --method DELETE "repos/$GH_REPO/releases/assets/$asset"
+          done < /tmp/public-companion-assets
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > /tmp/companion-release-tags
+          cat > /tmp/companion-release-notes.md <<'NOTES'
+          Download Virtuous Companion for Windows from https://virtuous.dk/companion after signing in to the Virtuous website.
+
+          Desktop installers are distributed only through the website. Versions 0.8.4 and earlier require one website download to switch to authenticated automatic updates; your existing setup is preserved.
+          NOTES
+          while IFS= read -r tag; do
+            test -n "$tag" || continue
+            gh release edit "$tag" --notes-file /tmp/companion-release-notes.md
+          done < /tmp/companion-release-tags
+      - name: Remove public Actions installer artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/actions/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "windows-release") | .id' > /tmp/public-companion-artifacts
+          while IFS= read -r artifact; do
+            test -n "$artifact" || continue
+            gh api --method DELETE "repos/$GH_REPO/actions/artifacts/$artifact"
+          done < /tmp/public-companion-artifacts
+

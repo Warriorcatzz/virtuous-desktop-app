@@ -20,12 +20,20 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const executable = path.join(installDir, 'Virtuous Companion.exe');
   const releaseDir = path.resolve(__dirname, '../release');
   const expectedVersion = require('../package.json').version;
+  const fixtureToken = 'c'.repeat(43);
+  let expectedInstallationId;
+  const requested = new Set();
   const allowed = new Set(['latest.yml', 'Virtuous-Companion-Setup.exe', 'Virtuous-Companion-Setup.exe.blockmap']);
   const server = http.createServer(async (req, res) => {
-    const name = new URL(req.url, 'http://localhost').pathname.slice(1);
+    const url = new URL(req.url, 'http://localhost');
+    const name = url.pathname.slice(1);
     if (!allowed.has(name)) { res.writeHead(404).end(); return; }
+    if (req.headers.authorization !== `Bearer ${fixtureToken}` || req.headers['x-virtuous-installation-id'] !== expectedInstallationId) { res.writeHead(401).end(); return; }
+    if (name === 'Virtuous-Companion-Setup.exe' && url.searchParams.get('version') !== expectedVersion) { res.writeHead(400).end(); return; }
+    requested.add(name);
     try {
-      const content = await fs.readFile(path.join(releaseDir, name));
+      let content = await fs.readFile(path.join(releaseDir, name));
+      if (name === 'latest.yml') content = Buffer.from(content.toString('utf8').replaceAll('Virtuous-Companion-Setup.exe', `Virtuous-Companion-Setup.exe?version=${expectedVersion}`));
       res.writeHead(200, { 'Content-Length': content.length, 'Cache-Control': 'no-store' });
       res.end(content);
     } catch { res.writeHead(500).end(); }
@@ -33,8 +41,8 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   let application;
   try {
-    // Keep unpublished CI artifacts local; the public GitHub feed is separately
-    // tested against the released assets. Hash and installer verification stay on.
+    // The fixture requires the same paired-device headers as the private feed.
+    // Installer checksum and actual NSIS upgrade verification stay enabled.
     await fs.writeFile(path.join(installDir, 'resources/app-update.yml'), `provider: generic\nurl: http://127.0.0.1:${server.address().port}\nupdaterCacheDirName: virtuous-upgrade-ci\n`);
     application = await _electron.launch({ executablePath: executable, timeout: 60_000 });
     const page = await application.firstWindow();
@@ -42,12 +50,13 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     const oldVersion = (await page.locator('#version').textContent()).slice(1);
     assert.notEqual(oldVersion, expectedVersion, 'Upgrade requires a previous release');
     const userData = await application.evaluate(({ app }) => app.getPath('userData'));
-    const installationId = await page.evaluate(async () => {
+    const installationId = await page.evaluate(async ({ fixtureToken }) => {
       const config = await window.virtuous.getConfig();
-      await window.virtuous.saveConfig({ wowRoot: 'C:\\Virtuous Upgrade Check', installationId: config.installationId });
+      await window.virtuous.saveConfig({ wowRoot: 'C:\\Virtuous Upgrade Check', installationId: config.installationId, token: fixtureToken, expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() });
       await window.virtuous.setBackgroundSettings({ startWithWindows: true, keepRunningInBackground: true });
       return config.installationId;
-    });
+    }, { fixtureToken });
+    expectedInstallationId = installationId;
     await page.getByRole('button', { name: 'Check for updates', exact: true }).click();
     const restart = page.getByRole('button', { name: 'Restart and update', exact: true });
     await restart.waitFor({ state: 'visible', timeout: 120_000 });
@@ -68,6 +77,9 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     assert.equal(config.wowRoot, 'C:\\Virtuous Upgrade Check');
     assert.equal(config.startWithWindows, true);
     assert.equal(config.keepRunningInBackground, true);
+    assert.equal(requested.has('latest.yml'), true, 'Metadata request must authenticate');
+    assert.equal(requested.has('Virtuous-Companion-Setup.exe'), true, 'Installer request must authenticate');
+    assert.notEqual(config.token, fixtureToken, 'Fixture device credential must remain encrypted on disk');
     console.log(JSON.stringify({ previousVersion: oldVersion, installedVersion, downloadedThroughUpdater: true, settingsPreserved: true }));
     // Give the silent installer time to finish its registry writes and relaunch.
     await wait(5_000);
@@ -77,3 +89,4 @@ const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
     execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-Process | Where-Object { $_.Path -eq $env:VIRTUOUS_UPGRADE_EXE } | Stop-Process -Force'], { env: { ...process.env, VIRTUOUS_UPGRADE_EXE: executable }, windowsHide: true });
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
+

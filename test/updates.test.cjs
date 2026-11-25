@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { EventEmitter } = require('node:events');
-const { createUpdateController, CHECK_INTERVAL_MS, CHECK_DELAY_MS, INSTALL_DELAY_MS } = require('../src/updates.cjs');
+const { createUpdateController, configureUpdateAuthentication, CHECK_INTERVAL_MS, CHECK_DELAY_MS, INSTALL_DELAY_MS } = require('../src/updates.cjs');
 const { releaseVersion } = require('../scripts/release-version.cjs');
 
 function fixture(options = {}) {
@@ -11,7 +11,7 @@ function fixture(options = {}) {
   let checks = 0, installs = 0;
   updater.checkForUpdates = async () => { checks++; updater.emit('update-not-available'); };
   updater.quitAndInstall = (silent, restart) => { assert.equal(silent, true); assert.equal(restart, true); installs++; };
-  const controller = createUpdateController({ app: { isPackaged: true, getVersion: () => '0.8.1' }, autoUpdater: updater, platform: 'win32', portable: false, publish: state => states.push(state), ...options });
+  const controller = createUpdateController({ app: { isPackaged: true, getVersion: () => '0.8.1' }, autoUpdater: updater, platform: 'win32', portable: false, publish: state => states.push(state), beforeCheck: async () => true, ...options });
   return { updater, controller, states, get checks() { return checks; }, get installs() { return installs; } };
 }
 
@@ -23,6 +23,7 @@ test('installed Windows app downloads stable updates automatically and installs 
   assert.equal(f.updater.autoInstallOnAppQuit, true);
   assert.equal(f.updater.allowPrerelease, false);
   assert.equal(f.updater.allowDowngrade, false);
+  assert.equal(f.updater.disableDifferentialDownload, true);
   assert.equal(f.controller.getState().status, 'current');
 });
 
@@ -108,3 +109,72 @@ test('quitting cancels pending automatic installation', () => {
   f.controller.stop();
   assert.deepEqual(cleared, ['install']);
 });
+
+test('unpaired and expired sessions never query update metadata', async () => {
+  for (const settings of [{}, { token: 'c'.repeat(43), installationId: 'valid-device-id', expiresAt: '2000-01-01T00:00:00Z' }]) {
+    const f = fixture({ beforeCheck: async () => configureUpdateAuthentication(f.updater, settings) });
+    await f.controller.check();
+    assert.equal(f.checks, 0);
+    assert.equal(f.controller.getState().status, 'auth-required');
+    assert.deepEqual(f.updater.requestHeaders, {});
+  }
+});
+
+test('missing credential hook fails closed', async () => {
+  const f = fixture({ beforeCheck: undefined });
+  await f.controller.check();
+  assert.equal(f.checks, 0);
+  assert.equal(f.controller.getState().status, 'auth-required');
+});
+
+test('paired session headers refresh before every metadata and installer check', async () => {
+  const settings = { token: 'a'.repeat(43), installationId: 'valid-device-id', expiresAt: '2099-01-01T00:00:00Z' };
+  const f = fixture({ beforeCheck: async () => configureUpdateAuthentication(f.updater, settings) });
+  f.updater.checkForUpdates = async () => {
+    assert.equal(f.updater.requestHeaders.Authorization, `Bearer ${settings.token}`);
+    assert.equal(f.updater.requestHeaders['x-virtuous-installation-id'], settings.installationId);
+    f.updater.emit('update-not-available');
+  };
+  await f.controller.check();
+  settings.token = 'b'.repeat(43);
+  await f.controller.check();
+  assert.equal(f.controller.getState().status, 'current');
+});
+
+test('a new pairing enables checks after the unpaired state', async () => {
+  let paired = false;
+  const f = fixture({ beforeCheck: async () => paired });
+  await f.controller.check();
+  paired = true;
+  await f.controller.check();
+  assert.equal(f.checks, 1);
+  assert.equal(f.controller.getState().status, 'current');
+});
+
+test('logout during credential loading prevents a stale update request', async () => {
+  let allow;
+  const f = fixture({ beforeCheck: () => new Promise(resolve => { allow = resolve; }) });
+  const checking = f.controller.check();
+  f.controller.suspend();
+  allow(true);
+  await checking;
+  assert.equal(f.checks, 0);
+  assert.equal(f.controller.getState().status, 'auth-required');
+});
+
+test('logout cancels the download and ignores late installer events', async () => {
+  let cancelled = 0;
+  const f = fixture();
+  f.updater.checkForUpdates = async () => ({ cancellationToken: { cancel: () => cancelled++ } });
+  await f.controller.check();
+  f.controller.suspend();
+  f.updater.emit('update-downloaded', { version: '0.8.2' });
+  f.updater.emit('error', new Error('cancelled'));
+  await f.controller.install();
+  assert.equal(cancelled, 1);
+  assert.equal(f.installs, 0);
+  assert.equal(f.controller.getState().status, 'auth-required');
+  assert.equal(f.updater.autoInstallOnAppQuit, false);
+  assert.deepEqual(f.updater.requestHeaders, {});
+});
+

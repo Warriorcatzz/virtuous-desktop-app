@@ -5,7 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { findSavedVariableFiles, syncFile, wowIsRunning } = require('./bridge.cjs');
 const { validateAuthorizeAttempt, validateCompanionSession } = require('./auth.cjs');
-const { createUpdateController } = require('./updates.cjs');
+const { createUpdateController, configureUpdateAuthentication } = require('./updates.cjs');
 const { createBackgroundSettings, STARTUP_DELAY_MS } = require('./background.cjs');
 
 let mainWindow;
@@ -58,11 +58,13 @@ async function discordLogin() {
     if (!response.ok) throw new Error(result.error === 'not_member' ? 'This Discord account is not a member of Virtuous.' : result.error === 'screening' ? 'Complete the Virtuous Discord membership screening first.' : 'Discord login was not completed.');
     const session = validateCompanionSession(result);
     await saveConfig({ token: session.sessionToken, profile: session.profile, expiresAt: session.expiresAt });
+    void updates?.check();
     return session.profile;
   }
   throw new Error('Discord login expired. Please try again.');
 }
 async function discordLogout() {
+  updates?.suspend();
   const settings = await loadConfig();
   if (settings.token) await fetch(new URL('/api/public/companion/auth/logout', settings.apiUrl), { method: 'POST', headers: { authorization: `Bearer ${settings.token}` } }).catch(() => {});
   await saveConfig({ token: '', profile: null, expiresAt: null });
@@ -162,6 +164,7 @@ if (primaryInstance) app.whenReady().then(async () => {
   const { autoUpdater } = require('electron-updater');
   updates = createUpdateController({
     app, autoUpdater,
+    beforeCheck: async () => configureUpdateAuthentication(autoUpdater, await loadConfig()),
     publish: state => {
       if (state.status === 'error') quitting = false;
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('updates:state', state);
@@ -201,3 +204,4 @@ if (primaryInstance) app.whenReady().then(async () => {
   }, launchQuietly ? STARTUP_DELAY_MS : 10_000);
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+

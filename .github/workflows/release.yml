@@ -15,8 +15,9 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -35,7 +36,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $config = Get-Content 'release/win-unpacked/resources/app-update.yml' -Raw
-          if ($config -notmatch 'provider: github' -or $config -notmatch 'repo: virtuous-desktop-app') { throw 'Missing production update feed' }
+          if ($config -notmatch 'provider: generic' -or $config -notmatch 'https://virtuous.dk/api/companion/updates') { throw 'Missing authenticated production update feed' }
           $metadata = Get-Content 'release/latest.yml' -Raw
           if ($metadata -notmatch 'Virtuous-Companion-Setup.exe' -or $metadata -notmatch 'sha512:') { throw 'Invalid update metadata' }
           $installDir = Join-Path $env:RUNNER_TEMP 'Virtuous Installer Smoke'
@@ -66,19 +67,15 @@ jobs:
           if ($entries.Count) { throw 'Uninstall registration was not removed' }
           $startup = Get-ItemProperty -Path $runKey -Name 'dk.virtuous.companion' -ErrorAction SilentlyContinue
           if ($startup) { throw 'Uninstall left the Windows startup entry behind' }
-      - name: Verify update from previous installed release
+      - id: previous
+        name: Download previous installer through workflow identity
+        run: node scripts/publish-private-release.cjs previous "$env:RUNNER_TEMP/previous-release/Virtuous-Companion-Setup.exe"
+      - name: Verify authenticated update from previous installed release
+        if: steps.previous.outputs.available == 'true'
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq '.tag_name' 2>$null
-          if ($LASTEXITCODE -ne 0) { Write-Host 'First release: no previous installer to upgrade.'; exit 0 }
           $previousDir = Join-Path $env:RUNNER_TEMP 'previous-release'
-          New-Item -ItemType Directory -Path $previousDir -Force | Out-Null
-          gh release download $latest --repo $env:GH_REPO --pattern 'Virtuous-Companion-Setup.exe' --dir $previousDir
-          if ($LASTEXITCODE -ne 0) { throw 'Could not download previous release' }
           $env:VIRTUOUS_UPGRADE_DIR = Join-Path $env:RUNNER_TEMP 'Virtuous Upgrade Smoke'
           $process = Start-Process -FilePath (Join-Path $previousDir 'Virtuous-Companion-Setup.exe') -ArgumentList '/S', "/D=$env:VIRTUOUS_UPGRADE_DIR" -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw 'Previous release install failed' }
@@ -90,55 +87,9 @@ jobs:
           if ($startup.'dk.virtuous.companion' -notmatch '--startup') { throw 'Upgrade did not preserve startup registration' }
           $process = Start-Process -FilePath (Join-Path $env:VIRTUOUS_UPGRADE_DIR 'Uninstall Virtuous Companion.exe') -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw 'Upgraded app uninstall failed' }
-      - name: Write installer checksum
-        shell: pwsh
-        run: |
-          $hash = (Get-FileHash 'release/Virtuous-Companion-Setup.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  Virtuous-Companion-Setup.exe" | Set-Content 'release/SHA256SUMS.txt' -Encoding ascii
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-release
-          if-no-files-found: error
-          path: |
-            release/Virtuous-Companion-Setup.exe
-            release/Virtuous-Companion-Setup.exe.blockmap
-            release/latest.yml
-            release/SHA256SUMS.txt
+      # Installer bytes stay in this job and private website storage. Public
+      # repository Actions artifacts and GitHub Releases would bypass login.
+      - name: Publish installer to authenticated website storage
+        if: steps.previous.outputs.already_published != 'true'
+        run: node scripts/publish-private-release.cjs publish
 
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.build.outputs.version }}
-      COMMIT_SHA: ${{ github.sha }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-release
-          path: release
-      - name: Publish completed release
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="v$VERSION"
-          if existing=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null); then
-            if [ "$existing" = false ]; then
-              echo "Published release $tag already exists; leaving its assets unchanged."
-              exit 0
-            fi
-          else
-            gh release create "$tag" --draft --target "$COMMIT_SHA" --title "Virtuous Companion $VERSION" --notes 'Windows installer with automatic updates, quiet startup, and background sync. Existing portable users: install this version once to enable automatic updates.'
-          fi
-          gh release upload "$tag" release/Virtuous-Companion-Setup.exe release/Virtuous-Companion-Setup.exe.blockmap release/latest.yml release/SHA256SUMS.txt --clobber
-          # Workflow concurrency is not FIFO. Never move latest backwards if an older run finishes later.
-          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || true)
-          make_latest=true
-          if [ -n "$latest" ]; then
-            newest=$(printf '%s\n%s\n' "${latest#v}" "$VERSION" | sort -V | tail -n1)
-            if [ "$newest" != "$VERSION" ]; then make_latest=false; fi
-          fi
-          gh release edit "$tag" --draft=false --latest="$make_latest"

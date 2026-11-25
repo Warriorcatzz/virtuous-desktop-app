@@ -12,6 +12,7 @@ function showUpdate(state) {
     installing: 'Finishing sync and restarting to install the update…',
     error: state.message || 'Updates are temporarily unavailable. We will try again automatically.',
     disabled: 'Automatic updates are available in the installed Windows app.',
+    'auth-required': 'Connect Discord to enable automatic updates.',
   };
   $('updateStatus').textContent = labels[status] || labels.idle;
   $('checkUpdate').hidden = status === 'disabled';
@@ -129,3 +130,4 @@ window.virtuous.onAutoSync(event => {
   $('state').className = 'pill ok';
 });
 init().catch(error => message(error.message, true));
+

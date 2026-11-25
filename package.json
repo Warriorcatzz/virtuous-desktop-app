@@ -27,7 +27,7 @@
     "productName": "Virtuous Companion",
     "copyright": "Copyright 2026 Virtuous Guild",
     "asar": true,
-    "publish": [{ "provider": "github", "owner": "Warriorcatzz", "repo": "virtuous-desktop-app", "releaseType": "release" }],
+    "publish": [{ "provider": "generic", "url": "https://virtuous.dk/api/companion/updates" }],
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -60,3 +60,4 @@
     }
   }
 }
+
