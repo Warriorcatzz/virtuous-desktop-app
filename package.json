@@ -1,0 +1,61 @@
+{
+  "name": "virtuous-desktop",
+  "version": "0.8.0",
+  "private": true,
+  "description": "Desktop bridge between the Virtuous WoW addon and the guild API",
+  "author": "Virtuous Guild",
+  "main": "src/main.cjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron .",
+    "test": "node --test",
+    "dist:win": "electron-builder --win --x64"
+  },
+  "devDependencies": {
+    "electron": "45.2.3",
+    "electron-builder": "26.18.1"
+  },
+  "dependencies": {
+    "electron-updater": "6.8.12"
+  },
+  "build": {
+    "appId": "dk.virtuous.companion",
+    "productName": "Virtuous Companion",
+    "copyright": "Copyright 2026 Virtuous Guild",
+    "asar": true,
+    "publish": [{ "provider": "github", "owner": "Warriorcatzz", "repo": "virtuous-desktop-app", "releaseType": "release" }],
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "renderer/**/*",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Virtuous-Companion-Setup.${ext}",
+      "include": "build/installer.nsh",
+      "perMachine": false,
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Virtuous Companion",
+      "uninstallDisplayName": "Virtuous Companion"
+    }
+  }
+}
