@@ -66,6 +66,30 @@ jobs:
           if ($entries.Count) { throw 'Uninstall registration was not removed' }
           $startup = Get-ItemProperty -Path $runKey -Name 'dk.virtuous.companion' -ErrorAction SilentlyContinue
           if ($startup) { throw 'Uninstall left the Windows startup entry behind' }
+      - name: Verify update from previous installed release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $latest = gh api "repos/$env:GH_REPO/releases/latest" --jq '.tag_name' 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'First release: no previous installer to upgrade.'; exit 0 }
+          $previousDir = Join-Path $env:RUNNER_TEMP 'previous-release'
+          New-Item -ItemType Directory -Path $previousDir -Force | Out-Null
+          gh release download $latest --repo $env:GH_REPO --pattern 'Virtuous-Companion-Setup.exe' --dir $previousDir
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download previous release' }
+          $env:VIRTUOUS_UPGRADE_DIR = Join-Path $env:RUNNER_TEMP 'Virtuous Upgrade Smoke'
+          $process = Start-Process -FilePath (Join-Path $previousDir 'Virtuous-Companion-Setup.exe') -ArgumentList '/S', "/D=$env:VIRTUOUS_UPGRADE_DIR" -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Previous release install failed' }
+          node scripts/verify-upgrade.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Automatic upgrade verification failed' }
+          $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Virtuous Companion')
+          if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne '${{ steps.version.outputs.version }}') { throw 'Upgrade did not update Windows app registration' }
+          $startup = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'dk.virtuous.companion'
+          if ($startup.'dk.virtuous.companion' -notmatch '--startup') { throw 'Upgrade did not preserve startup registration' }
+          $process = Start-Process -FilePath (Join-Path $env:VIRTUOUS_UPGRADE_DIR 'Uninstall Virtuous Companion.exe') -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'Upgraded app uninstall failed' }
       - name: Write installer checksum
         shell: pwsh
         run: |
@@ -118,4 +142,3 @@ jobs:
             if [ "$newest" != "$VERSION" ]; then make_latest=false; fi
           fi
           gh release edit "$tag" --draft=false --latest="$make_latest"
-
