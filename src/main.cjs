@@ -7,6 +7,7 @@ const { findSavedVariableFiles, syncFile, wowIsRunning } = require('./bridge.cjs
 const { validateAuthorizeAttempt, validateCompanionSession } = require('./auth.cjs');
 const { createUpdateController, configureUpdateAuthentication } = require('./updates.cjs');
 const { createBackgroundSettings, STARTUP_DELAY_MS } = require('./background.cjs');
+const { syncChangedFiles } = require('./file-sync.cjs');
 
 let mainWindow;
 let syncInFlight = null;
@@ -87,15 +88,7 @@ async function performSync({ automatic = false } = {}) {
       if (automatic) return [];
       throw new Error('No Virtuous Companion SavedVariables found. Install the addon, log in once, then use /reload.');
     }
-    const results = [];
-    for (const file of files) {
-      const fingerprint = await fileFingerprint(file);
-      const changed = observedFiles.get(file) !== fingerprint;
-      if (automatic && !changed) continue;
-      const result = await syncFile(file, settings);
-      observedFiles.set(file, fingerprint);
-      results.push({ file, ...result });
-    }
+    const results = await syncChangedFiles(files, { ...settings, relayStateDir: path.join(app.getPath('userData'), 'relay-state') }, { automatic, observedFiles, fileFingerprint, syncFile });
     const refreshedProfile = results.find(result => result.profile)?.profile;
     if (refreshedProfile) await saveConfig({ profile: refreshedProfile });
     return results;
