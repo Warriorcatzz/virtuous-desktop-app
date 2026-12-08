@@ -1,6 +1,6 @@
 {
   "name": "virtuous-desktop",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Desktop bridge between the Virtuous WoW addon and the guild API",
   "author": "Virtuous Guild",

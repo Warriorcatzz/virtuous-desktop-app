@@ -4,6 +4,7 @@ const path = require('node:path');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { parseSavedVariables, serializeLua } = require('./lua.cjs');
+const { syncProfessions } = require('./professions.cjs');
 const { prepareRelay, finishRelay, relayCapability } = require('./relay.cjs');
 const execFileAsync = promisify(execFile);
 
@@ -117,7 +118,9 @@ function raidDirectorySnapshot(inbound) {
 }
 async function incomingDiscordRoster(inbound, settings) {
   const fallback = discordRosterSnapshot(inbound);
-  if (Array.isArray(inbound.discordRoster) || new URL(settings.apiUrl).origin !== 'https://virtuous.dk') return fallback;
+  // The database API owns this directory, including registered alt ownership.
+  // An older website deployment may still supply a less complete inline copy.
+  if (new URL(settings.apiUrl).origin !== 'https://virtuous.dk') return fallback;
   const response = await fetch('https://data.virtuous.dk/api/v1/guilds/991209303082012702/companion-roster?env=live', {
     headers: { authorization: `Bearer ${settings.token}`, 'x-virtuous-installation-id': settings.installationId },
     signal: AbortSignal.timeout(15_000),
@@ -146,6 +149,7 @@ async function syncFile(file, settings) {
   const inbound = validateResponse(await response.json());
   const relayed = await finishRelay(relayQueue, inbound.relayReceipts);
   const discordRoster = await incomingDiscordRoster(inbound, settings);
+  const professions = await syncProfessions({ file, addon, inbound, settings, previousDirectory: previous.professionDirectory, previousCatalogue: previous.professionCatalogue });
   const inbox = {
     protocol: 1, generatedAt: new Date().toISOString(), cursor: inbound.cursor || null,
     acknowledgedEventIds: inbound.acknowledgedEventIds, tickets: inbound.tickets,
@@ -155,10 +159,12 @@ async function syncFile(file, settings) {
     discordRoster,
     relay: relayCapability(inbound.relay),
     relayReceipts: relayed.relayReceipts,
+    professionDirectory: professions.professionDirectory,
+    professionCatalogue: professions.professionCatalogue,
     officerTools: inbound.officerTools && typeof inbound.officerTools === 'object' ? inbound.officerTools : { authorized: false, entries: [] },
-    notices: Array.isArray(inbound.notices) ? inbound.notices : [],
+    notices: [...(Array.isArray(inbound.notices) ? inbound.notices : []), ...professions.notices],
   };
   const dataFile = await writeDataAddon(file, inbox);
-  return { uploaded: events.length, acknowledged: inbound.acknowledgedEventIds.length, received: inbound.tickets.length, raids: inbox.raids.length, profile: inbound.profile || null, reloadRequired: true, retryRequired: relayed.retryRequired, dataFile };
+  return { uploaded: events.length, acknowledged: inbound.acknowledgedEventIds.length, received: inbound.tickets.length, raids: inbox.raids.length, profile: inbound.profile || null, reloadRequired: true, retryRequired: professions.retryRequired || relayed.retryRequired, dataFile };
 }
 module.exports = { findSavedVariableFiles, readBridgeFile, syncFile, writeDataAddon, clientRootFromSavedVariables, wowIsRunning, discordRosterSnapshot };
