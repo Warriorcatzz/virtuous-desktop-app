@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 let installationId;
+let connection = { profile: null, expiresAt: null, authRequired: false };
 
 function showUpdate(state) {
   const status = state.status;
@@ -55,24 +56,44 @@ function showResults(results) {
   for (const item of results) {
     const row = document.createElement('li');
     row.textContent = `${item.uploaded} uploaded - ${item.acknowledged} acknowledged - ${item.received} tickets and ${item.raids || 0} raids prepared for /reload`;
+    if (item.professionSync) row.textContent += ` - ${item.professionSync.skills.uploaded} profession skills and ${item.professionSync.recipes.uploaded} recipe scans uploaded`;
     $('results').append(row);
+    for (const notice of item.notices || []) {
+      const warning = document.createElement('li'); warning.textContent = notice; $('results').append(warning);
+    }
   }
+}
+
+function showSyncOutcome(results, at, automatic = false) {
+  const outcome = window.VirtuousSyncStatus.syncOutcome(results, at, automatic);
+  message(outcome.text, outcome.error);
+  $('state').textContent = outcome.state;
+  $('state').className = outcome.className;
 }
 
 function message(text, error = false) {
   $('lastSync').textContent = text;
   $('lastSync').style.color = error ? '#ff8f9b' : '';
 }
-function showProfile(profile) {
-  const connected = Boolean(profile);
+function showProfile(profile, expiresAt = null, authRequired = false) {
+  connection = { profile, expiresAt, authRequired };
+  const status = window.VirtuousSessionStatus.connectionStatus(connection);
+  const connected = status.status === 'connected';
   const box = $('discordProfile');
   box.querySelector('strong').textContent = profile ? profile.name : 'Not connected';
-  box.querySelector('small').textContent = profile ? 'Verified Virtuous Discord member' : 'Only Virtuous members can synchronise.';
-  $('roleList').replaceChildren(...(profile?.roles || []).map(role => {
+  box.querySelector('small').textContent = status.description;
+  $('roleList').replaceChildren(...(connected ? profile?.roles || [] : []).map(role => {
     const badge = document.createElement('span'); badge.textContent = role.name; return badge;
   }));
   $('login').hidden = connected;
-  $('logout').hidden = !connected;
+  $('login').textContent = status.loginLabel;
+  $('logout').hidden = !profile;
+}
+function showExpiredConnection() {
+  showProfile(connection.profile, connection.expiresAt, true);
+  message(window.VirtuousSessionStatus.EXPIRED_MESSAGE, true);
+  $('state').textContent = 'Discord connection expired';
+  $('state').className = 'pill';
 }
 async function scan() {
   const root = $('wowRoot').value; if (!root) return;
@@ -88,9 +109,10 @@ async function init() {
   const config = await window.virtuous.getConfig();
   installationId = config.installationId;
   $('wowRoot').value = config.wowRoot;
-  showProfile(config.profile);
+  showProfile(config.profile, config.expiresAt);
   await scan();
-  if (config.profile) message('Watching addon files for changes every two minutes.');
+  if (window.VirtuousSessionStatus.connectionStatus(connection).status === 'auth-required') showExpiredConnection();
+  else if (config.profile) message('Watching addon files for changes every two minutes.');
 }
 $('browse').onclick = async () => {
   const root = await window.virtuous.chooseWow();
@@ -100,7 +122,8 @@ $('login').onclick = async () => {
   $('login').disabled = true; message('Complete the Discord login in your browser…');
   try {
     await window.virtuous.saveConfig({ wowRoot: $('wowRoot').value, installationId });
-    const profile = await window.virtuous.discordLogin(); showProfile(profile);
+    const profile = await window.virtuous.discordLogin();
+    const config = await window.virtuous.getConfig(); showProfile(profile, config.expiresAt);
     message(`Connected as ${profile.name}.`); $('state').textContent = 'Discord connected'; $('state').className = 'pill ok';
   } catch (error) { message(error.message, true); }
   finally { $('login').disabled = false; }
@@ -112,22 +135,26 @@ $('logout').onclick = async () => {
   finally { $('logout').disabled = false; }
 };
 $('sync').onclick = async () => {
+  if (window.VirtuousSessionStatus.connectionStatus(connection).status === 'auth-required') { showExpiredConnection(); return; }
   $('sync').disabled = true; $('results').replaceChildren(); message('Synchronising…');
   try {
     await window.virtuous.saveConfig({ wowRoot: $('wowRoot').value, installationId });
     const results = await window.virtuous.sync();
     showResults(results);
-    message(`Completed at ${new Date().toLocaleTimeString()}. Use /reload in WoW to import the latest data.`);
-    $('state').textContent = 'Ready for /reload'; $('state').className = 'pill ok';
-  } catch (error) { message(error.message, true); }
+    showSyncOutcome(results, new Date().toISOString());
+  } catch (error) {
+    if (/Discord connection expired|Reconnect Discord/.test(error.message)) showExpiredConnection();
+    else message(error.message, true);
+  }
   finally { $('sync').disabled = false; }
 };
 window.virtuous.onAutoSync(event => {
-  if (!event.ok) { message(`Automatic sync: ${event.error}`, true); return; }
+  if (!event.ok) {
+    if (event.code === 'AUTH_REQUIRED' || /Discord connection expired|Reconnect Discord/.test(event.error)) showExpiredConnection();
+    else message(`Automatic sync: ${event.error}`, true);
+    return;
+  }
   showResults(event.results);
-  message(`Automatically synchronised at ${new Date(event.at).toLocaleTimeString()}. Use /reload in WoW to import the latest data.`);
-  $('state').textContent = 'Ready for /reload';
-  $('state').className = 'pill ok';
+  showSyncOutcome(event.results, event.at, true);
 });
 init().catch(error => message(error.message, true));
-

@@ -7,6 +7,7 @@ const MAX_BYTES = 512 * 1024;
 const MAX_DIRECTORY = 20_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const acknowledged = new Map();
+const acknowledgedSkills = new Map();
 const plain = value => Boolean(value && typeof value === 'object' && !Array.isArray(value));
 const list = value => Array.isArray(value) ? value : plain(value) && Object.keys(value).length === 0 ? [] : null;
 const text = (value, max, empty = false) => typeof value === 'string' && (empty || value.trim()) && value.length <= max && !/[\u0000-\u001f\u007f]/u.test(value) ? value.trim() : null;
@@ -66,6 +67,56 @@ function professionSnapshots(scans, characters) {
   };
   if (Array.isArray(scans)) scans.slice(0, 500).forEach(scan => visit(scan)); else visit(scans);
   return { snapshots, skipped };
+}
+
+// Native profession-list observations and recipe scans have different clocks.
+// A newer skill must never manufacture a newer or complete recipe scan. These
+// stores contain this account's own native observations; shared guild providers
+// and the downloaded recipe directory are deliberately never considered.
+function professionSkillObservations(addon, characters) {
+  const aliases = ownedCharacters(characters), latest = new Map(), nativeProfiles = new Set();
+  let skipped = 0;
+  const visit = (guid, character, profession, observedAt, observationId, nativeProfile = false) => {
+    // Older profession profiles have no observation date. File timestamps or
+    // the current sync time cannot tell us when those values were observed.
+    if (observedAt == null || observationId == null) return;
+    const observed = typeof observedAt === 'number' && Number.isFinite(observedAt) ? new Date(observedAt * 1000) : null;
+    if (!plain(character) || character.guid !== guid || !text(character.guid, 80)
+      || !/^[A-Za-z0-9]+(?:[-:][A-Za-z0-9]+)*[-:]?$/.test(character.guid)
+      || !text(character.name, 160) || !text(character.realm, 100)
+      || !plain(profession) || !integer(profession.id) || !text(profession.name, 100)
+      || !integer(profession.rank, 10000, 0) || !integer(profession.maxRank, 10000, 0) || profession.rank > profession.maxRank
+      || !observed || !Number.isFinite(observed.getTime()) || observed.getTime() < 946684800000 || observed.getTime() > Date.now() + 300_000
+      || typeof observationId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(observationId)) { skipped++; return; }
+    const owners = aliases.get(alias(character.name));
+    if (owners?.size !== 1) { skipped++; return; }
+    const characterId = [...owners][0], key = `${characterId}:${profession.id}`;
+    // New addon profiles have their own skill clock. Recipe-event clocks can
+    // advance independently within a second, so they are only a migration
+    // fallback once a properly dated native skill observation exists.
+    if (!nativeProfile && nativeProfiles.has(key)) return;
+    if (nativeProfile) nativeProfiles.add(key);
+    const value = { characterId, character: { guid: character.guid.trim(), name: character.name.trim(), realm: character.realm.trim() },
+      profession: { id: profession.id, name: profession.name.trim(), rank: profession.rank, maxRank: profession.maxRank },
+      observedAt: observed.toISOString(), observationId };
+    const previous = latest.get(key);
+    if (!previous || Date.parse(value.observedAt) > Date.parse(previous.observedAt)) latest.set(key, value);
+  };
+  for (const [guid, profile] of Object.entries(plain(addon.professionProfiles) ? addon.professionProfiles : {}).slice(0, 100)) {
+    if (!plain(profile)) continue;
+    for (const profession of (list(profile.professions) ?? []).slice(0, 20)) {
+      visit(guid, profile.character, profession, profession?.observedAt, profession?.observationId, true);
+    }
+  }
+  for (const source of [addon.professionScans, addon.professionPeerScans]) {
+    for (const [guid, scans] of Object.entries(plain(source) ? source : {}).slice(0, 100)) {
+      for (const scan of Object.values(plain(scans) ? scans : {}).slice(0, 20)) {
+        if (!plain(scan) || scan.character?.guid !== guid) continue;
+        visit(guid, scan.character, scan.profession, scan.scannedAt, scan.scanId);
+      }
+    }
+  }
+  return { skillObservations: [...latest.values()], skipped };
 }
 
 function professionDirectory(value, { fromLua = false } = {}) {
@@ -145,7 +196,8 @@ async function syncProfessions({ file, addon, inbound, settings, previousDirecto
   catch { try { directory = professionDirectory(list(addon.professionDirectory) ?? [], { fromLua: true }); } catch { /* Invalid old data is never forwarded. */ } }
   try { catalogue = professionCatalogue(usedPrevious ? previousCatalogue : addon.professionCatalogue); } catch { /* Invalid cached metadata is excluded. */ }
   const notices = [];
-  const result = () => ({ professionDirectory: directory, professionCatalogue: catalogue, notices, retryRequired });
+  const status = { skills: { state: 'not-observed', uploaded: 0, skipped: 0 }, recipes: { state: 'not-observed', uploaded: 0, skipped: 0 }, directory: 'cached' };
+  const result = () => ({ professionDirectory: directory, professionCatalogue: catalogue, notices, retryRequired, status });
   if (new URL(settings.apiUrl).origin !== 'https://virtuous.dk' || !/^[A-Za-z0-9_-]{43}$/.test(settings.token) || !UUID.test(settings.installationId)) return result();
   const headers = { authorization: `Bearer ${settings.token}`, 'x-virtuous-installation-id': settings.installationId };
   const cacheKey = createHash('sha256').update(`${file}\0${settings.installationId}\0${settings.token}`).digest('hex');
@@ -155,8 +207,46 @@ async function syncProfessions({ file, addon, inbound, settings, previousDirecto
   }
   const accepted = acknowledged.get(cacheKey);
   const fingerprint = snapshot => createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+  if (!acknowledgedSkills.has(cacheKey)) {
+    if (acknowledgedSkills.size >= 100) acknowledgedSkills.delete(acknowledgedSkills.keys().next().value);
+    acknowledgedSkills.set(cacheKey, new Map());
+  }
+  const acceptedSkills = acknowledgedSkills.get(cacheKey);
+  // Skills are sent first and acknowledged separately. A recipe coverage error
+  // or unavailable catalogue must not prevent a current native rank uploading.
+  try {
+    const { skillObservations, skipped } = professionSkillObservations(addon, inbound.characters);
+    status.skills.skipped = skipped;
+    status.skills.state = skipped ? 'pending' : skillObservations.length ? 'synced' : 'not-observed';
+    if (skipped) {
+      retryRequired = true;
+      notices.push('Some profession skills could not be linked to one of your registered characters. They remain saved for a later sync.');
+    }
+    const pending = skillObservations.filter(observation => acceptedSkills.get(`${observation.characterId}:${observation.profession.id}`) !== fingerprint(observation));
+    for (let offset = 0; offset < pending.length; offset += 8) {
+      const skillObservations = pending.slice(offset, offset + 8);
+      const response = await fetch(ENDPOINT, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ protocol: 1, skillObservations }), signal: AbortSignal.timeout(30_000) });
+      if (!response.ok) throw new Error(`Profession skill upload failed (${response.status}).`);
+      const reply = envelope(await responseJson(response, 8 * 1024 * 1024));
+      if (!Array.isArray(reply.skillAcks)) throw new Error('Invalid profession skill acknowledgement.');
+      for (const observation of skillObservations) {
+        if (!reply.skillAcks.some(ack => ack?.characterId === observation.characterId && ack.professionId === observation.profession.id
+          && ack.observationId === observation.observationId && ['accepted', 'duplicate', 'stale'].includes(ack.status))) throw new Error('Missing profession skill acknowledgement.');
+        acceptedSkills.set(`${observation.characterId}:${observation.profession.id}`, fingerprint(observation));
+        status.skills.uploaded++;
+      }
+    }
+  } catch (error) {
+    retryRequired = true;
+    status.skills.state = 'failed';
+    notices.push(`${error.message} Your saved profession skills will retry on the next sync.`);
+  }
+  let stage = 'recipes';
   try {
     const { snapshots, skipped } = professionSnapshots(addon.professionScans, inbound.characters);
+    status.recipes.skipped = skipped;
+    status.recipes.state = skipped ? 'pending' : snapshots.length ? 'synced' : 'not-observed';
     if (skipped) {
       retryRequired = true;
       notices.push('Some profession scans are incomplete or do not match one of your registered characters. They remain saved for a later sync.');
@@ -165,6 +255,8 @@ async function syncProfessions({ file, addon, inbound, settings, previousDirecto
     const batches = []; let batch = [];
     for (const snapshot of pending) {
       if (Buffer.byteLength(JSON.stringify({ protocol: 1, snapshots: [snapshot] }), 'utf8') > MAX_BYTES) {
+        retryRequired = true;
+        status.recipes.state = 'pending';
         notices.push('A profession scan exceeds the upload limit and remains saved.'); continue;
       }
       if (batch.length === 8 || Buffer.byteLength(JSON.stringify({ protocol: 1, snapshots: [...batch, snapshot] }), 'utf8') > MAX_BYTES) { batches.push(batch); batch = []; }
@@ -175,21 +267,23 @@ async function syncProfessions({ file, addon, inbound, settings, previousDirecto
     for (const snapshots of batches) {
       const response = await fetch(ENDPOINT, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ protocol: 1, snapshots }), signal: AbortSignal.timeout(30_000) });
-      if (response.status === 404) { retryRequired = true; unavailable = true; break; }
+      if (response.status === 404) { retryRequired = true; unavailable = true; status.recipes.state = 'failed'; notices.push('Profession recipes could not sync. Your saved scans will retry on the next sync.'); break; }
       if (!response.ok) throw new Error(`Profession upload failed (${response.status}).`);
       const reply = envelope(await responseJson(response, 8 * 1024 * 1024));
       if (!Array.isArray(reply.acks)) throw new Error('Invalid profession upload acknowledgement.');
       for (const snapshot of snapshots) {
         if (reply.acks.some(ack => ack?.characterId === snapshot.characterId && ack.professionId === snapshot.profession.id && ack.scanId === snapshot.scanId && ['accepted', 'duplicate', 'stale'].includes(ack.status))) {
           accepted.set(`${snapshot.characterId}:${snapshot.profession.id}`, fingerprint(snapshot));
+          status.recipes.uploaded++;
         } else throw new Error('Missing profession upload acknowledgement.');
       }
     }
     if (unavailable) return result();
+    stage = 'directory';
     const collected = [], keys = new Set(); let offset = 0, bytes = 0, nextCatalogue;
     for (let page = 0; page <= MAX_DIRECTORY / 500; page++) {
       const response = await fetch(`${ENDPOINT}&limit=500&offset=${offset}`, { headers, signal: AbortSignal.timeout(15_000) });
-      if (response.status === 404) { retryRequired = true; return result(); }
+      if (response.status === 404) { retryRequired = true; status.directory = 'failed'; notices.push('The guild profession directory could not sync. The previous directory is kept for the next retry.'); return result(); }
       if (!response.ok) throw new Error(`Profession directory sync failed (${response.status}).`);
       const reply = envelope(await responseJson(response, 8 * 1024 * 1024)), entries = professionDirectory(reply.professionDirectory);
       const pageCatalogue = professionCatalogue(reply.catalogue);
@@ -204,16 +298,17 @@ async function syncProfessions({ file, addon, inbound, settings, previousDirecto
         keys.add(key);
       }
       collected.push(...entries);
-      if (!reply.hasMore) { directory = collected; catalogue = nextCatalogue; return result(); }
+      if (!reply.hasMore) { directory = collected; catalogue = nextCatalogue; status.directory = 'synced'; return result(); }
       if (!entries.length || !Number.isSafeInteger(reply.nextOffset) || reply.nextOffset !== offset + entries.length) throw new Error('Profession directory is incomplete.');
       offset = reply.nextOffset;
     }
     throw new Error('Profession directory exceeds the sync limit.');
   } catch {
     retryRequired = true;
+    if (stage === 'recipes') status.recipes.state = 'failed'; else status.directory = 'failed';
     notices.push('Professions could not sync. Your previous guild profession directory is kept; the next sync will retry.');
   }
   return result();
 }
 
-module.exports = { professionSnapshots, professionDirectory, professionCatalogue, syncProfessions };
+module.exports = { professionSnapshots, professionSkillObservations, professionDirectory, professionCatalogue, syncProfessions };

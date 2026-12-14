@@ -5,6 +5,7 @@ const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { parseSavedVariables, serializeLua } = require('./lua.cjs');
 const { syncProfessions } = require('./professions.cjs');
+const { requireActiveSession } = require('./session-status.js');
 const { prepareRelay, finishRelay, relayCapability } = require('./relay.cjs');
 const execFileAsync = promisify(execFile);
 
@@ -134,6 +135,7 @@ async function incomingDiscordRoster(inbound, settings) {
   return snapshot.discordRoster;
 }
 async function syncFile(file, settings) {
+  requireActiveSession(settings);
   const { variables } = await readBridgeFile(file);
   const addon = variables.VirtuousAddonDB || {};
   const events = Array.isArray(addon.outbox) ? addon.outbox : [];
@@ -165,6 +167,8 @@ async function syncFile(file, settings) {
     notices: [...(Array.isArray(inbound.notices) ? inbound.notices : []), ...professions.notices],
   };
   const dataFile = await writeDataAddon(file, inbox);
-  return { uploaded: events.length, acknowledged: inbound.acknowledgedEventIds.length, received: inbound.tickets.length, raids: inbox.raids.length, profile: inbound.profile || null, reloadRequired: true, retryRequired: professions.retryRequired || relayed.retryRequired, dataFile };
+  return { uploaded: events.length, acknowledged: inbound.acknowledgedEventIds.length, received: inbound.tickets.length, raids: inbox.raids.length, profile: inbound.profile || null,
+    reloadRequired: true, retryRequired: professions.retryRequired || relayed.retryRequired,
+    professionSync: professions.status, notices: inbox.notices, dataFile };
 }
 module.exports = { findSavedVariableFiles, readBridgeFile, syncFile, writeDataAddon, clientRootFromSavedVariables, wowIsRunning, discordRosterSnapshot };

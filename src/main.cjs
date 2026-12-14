@@ -8,6 +8,7 @@ const { validateAuthorizeAttempt, validateCompanionSession } = require('./auth.c
 const { createUpdateController, configureUpdateAuthentication } = require('./updates.cjs');
 const { createBackgroundSettings, STARTUP_DELAY_MS } = require('./background.cjs');
 const { syncChangedFiles } = require('./file-sync.cjs');
+const { requireActiveSession } = require('./session-status.js');
 
 let mainWindow;
 let syncInFlight = null;
@@ -79,6 +80,7 @@ async function performSync({ automatic = false } = {}) {
   if (syncInFlight) return syncInFlight;
   syncInFlight = (async () => {
     const settings = await loadConfig();
+    requireActiveSession(settings);
     if (!settings.wowRoot || !settings.token) {
       if (automatic) return [];
       throw new Error('Choose the WoW folder and connect Discord first.');
@@ -101,7 +103,7 @@ async function automaticSync() {
     const results = await performSync({ automatic: true });
     if (results.length && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sync:auto-result', { ok: true, results, at: new Date().toISOString() });
   } catch (error) {
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sync:auto-result', { ok: false, error: error.message, at: new Date().toISOString() });
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('sync:auto-result', { ok: false, error: error.message, code: error.code || null, at: new Date().toISOString() });
   }
 }
 function showWindow() {

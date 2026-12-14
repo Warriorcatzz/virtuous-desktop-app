@@ -24,7 +24,9 @@ const scan = (id = 164) => ({ scanId: `prof:Player-6941-0064F93B:${id}:abc`, sca
 const reply = value => ({ ok: true, status: 200, json: async () => ({ ...base, ...value }) });
 const directoryReply = entries => reply({ professionDirectory: entries, hasMore: false, nextOffset: null });
 function acknowledge(options) {
-  return reply({ acks: JSON.parse(options.body).snapshots.map(s => ({ characterId: s.characterId, professionId: s.profession.id, scanId: s.scanId, status: 'accepted' })) });
+  const body = JSON.parse(options.body);
+  return reply({ acks: (body.snapshots || []).map(s => ({ characterId: s.characterId, professionId: s.profession.id, scanId: s.scanId, status: 'accepted' })),
+    skillAcks: (body.skillObservations || []).map(s => ({ characterId: s.characterId, professionId: s.profession.id, observationId: s.observationId, status: 'accepted' })) });
 }
 async function fixture(t, addon) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'virtuous-professions-'));
@@ -79,6 +81,7 @@ test('catalogue coverage survives the real bridge without becoming a complete sc
     if (new URL(url).pathname.endsWith('/companion-roster')) return reply({ discordRoster: [] });
     if (new URL(url).origin === 'https://virtuous.dk') return reply({ tickets: [], acknowledgedEventIds: ['ticket-action'], characters, discordRoster: [] });
     if (options.method === 'POST') {
+      if (JSON.parse(options.body).skillObservations) return acknowledge(options);
       uploads.push(JSON.parse(options.body));
       return unknownVersion ? { ok: false, status: 409 } : acknowledge(options);
     }
